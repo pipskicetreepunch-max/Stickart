@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Stick Art Online</title>
+<style>
+  html,body{margin:0;height:100%;background:#f4f1ea;overflow:hidden;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#1b1b1b;touch-action:none;-webkit-user-select:none;user-select:none}
+  canvas{display:block;width:100vw;height:100vh}
+  #hud{position:fixed;top:10px;left:10px;background:rgba(255,255,255,.88);border-radius:10px;padding:8px 12px;font-size:14px;min-width:170px;box-shadow:0 1px 4px rgba(0,0,0,.15)}
+  #hud b{font-size:15px}
+  #hud .bar{height:6px;background:#ddd;border-radius:3px;margin:4px 0 6px;overflow:hidden}
+  #hud .bar>div{height:100%;background:#3b7a3b;width:0}
+  #net{position:fixed;top:10px;right:10px;display:flex;flex-direction:column;align-items:flex-end;gap:6px;max-width:60vw}
+  button{font:inherit;font-weight:600;border:0;border-radius:8px;padding:8px 14px;background:#1b1b1b;color:#fff;cursor:pointer}
+  #status{background:rgba(255,255,255,.88);border-radius:8px;padding:6px 10px;font-size:13px;text-align:right}
+  #menu{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(244,241,234,.94);z-index:10}
+  #menu .card{background:#fff;border-radius:14px;padding:22px;width:min(340px,86vw);box-shadow:0 4px 20px rgba(0,0,0,.15);text-align:center}
+  #menu h1{margin:0 0 4px;font-size:26px;letter-spacing:.5px}
+  #menu p{margin:4px 0 14px;color:#555;font-size:14px}
+  #menu input{font:inherit;width:100%;box-sizing:border-box;padding:10px;border:1px solid #ccc;border-radius:8px;margin-bottom:8px;text-align:center}
+  #menu button{width:100%;margin-top:6px;padding:12px}
+  #chopBtn{position:fixed;right:22px;bottom:30px;width:88px;height:88px;border-radius:50%;font-size:16px;display:none;opacity:.92}
+  #hint{position:fixed;bottom:10px;left:50%;transform:translateX(-50%);font-size:13px;color:#444;background:rgba(255,255,255,.75);padding:4px 10px;border-radius:6px;white-space:nowrap}
+  #toast{position:fixed;top:64px;left:50%;transform:translateX(-50%);background:#1b1b1b;color:#fff;padding:8px 14px;border-radius:8px;font-size:14px;opacity:0;transition:opacity .3s;pointer-events:none;z-index:20}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div id="hud">
+  <div><b id="hudName">You</b></div>
+  <div style="margin-top:4px">Woodcutting <b id="wcLvl">1</b></div>
+  <div class="bar"><div id="wcBar"></div></div>
+  <div>Logs: <b id="logs">0</b></div>
+</div>
+
+<div id="net">
+  <button id="inviteBtn">Host co-op</button>
+  <div id="status">Solo</div>
+</div>
+
+<button id="chopBtn">CHOP</button>
+<div id="hint">Move: WASD / arrows · Chop: Space</div>
+<div id="toast"></div>
+
+<div id="menu">
+  <div class="card">
+    <h1>Stick Art Online</h1>
+    <p id="menuText">Survival prototype · build 1</p>
+    <input id="nameIn" maxlength="14" placeholder="Your name">
+    <button id="playBtn">Play</button>
+    <p id="libWarn" style="display:none;color:#a33;margin-top:10px">Co-op library didn't load — solo only.</p>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+"use strict";
+// ---------- world ----------
+const W = 1000, D = 600;               // world width (x) and depth (z: 0 = far, D = near)
+const CHOP_TIME = 0.55, CHOP_HIT = 0.30;
+const REGROW_MS = 25000;
+const PREFIX = 'stickartonline-v1-';
+
+const cv = document.getElementById('c'), g = cv.getContext('2d');
+let vw, vh;
+function resize(){
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  vw = innerWidth; vh = innerHeight;
+  cv.width = vw * dpr; cv.height = vh * dpr;
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+addEventListener('resize', resize); resize();
+
+const lerp = (a, b, t) => a + (b - a) * t;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+function view(){
+  const top = vh * 0.2, bot = vh * 0.93;
+  const nearHalf = Math.min(vw * 0.47, (bot - top) * 1.3);
+  const farHalf = nearHalf * 0.5;
+  const unit = Math.min((bot - top) * 0.3, nearHalf * 0.28);
+  return { top, bot, nearHalf, farHalf, unit, cx: vw / 2 };
+}
+function depthT(z){ const t = z / D; return t * 0.65 + t * t * 0.35; } // far rows compress
+function proj(V, x, z){
+  const t = z / D;
+  return { x: V.cx + (x / W - 0.5) * 2 * lerp(V.farHalf, V.nearHalf, t),
+           y: lerp(V.top, V.bot, depthT(z)),
+           s: lerp(0.42, 1, t) };
+}
+
+// ---------- state ----------
+function makeTrees(){
+  const pts = [[110,90],[300,40],[820,70],[935,270],[70,330],[640,180],[470,110],[790,440],[200,520],[560,330]];
+  return pts.map(([x, z], i) => ({ id: i, x, z, hp: 4, max: 4, down: false, regrowAt: 0, shake: 0 }));
+}
+let trees = makeTrees();
+
+function load(k, d){ try { const v = localStorage.getItem('sao_' + k); return v === null ? d : JSON.parse(v); } catch(e){ return d; } }
+function save(k, v){ try { localStorage.setItem('sao_' + k, JSON.stringify(v)); } catch(e){} }
+
+const me = { id: 'local', name: load('name', ''), x: 500, z: 470, face: 1, moving: false, phase: 0, chop: -1, hitDone: false,
+             xp: load('xp', 0), logs: load('logs', 0) };
+const others = new Map();   // id -> remote player
+const floaters = [];
+
+function level(xp){ return 1 + Math.floor(Math.sqrt(xp / 40)); }
+function xpFor(l){ return 40 * (l - 1) * (l - 1); }
+
+// ---------- networking (PeerJS / WebRTC) ----------
+let peer = null, mode = 'solo', hostConn = null, roomCode = null, shareUrl = null;
+const conns = new Map();
+const isAuthority = () => mode !== 'guest';
+
+function code5(){ const c = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; let s = ''; for (let i = 0; i < 5; i++) s += c[Math.floor(Math.random() * c.length)]; return s; }
+function setStatus(t){ document.getElementById('status').textContent = t; }
+function updateStatus(){
+  if (mode === 'host') setStatus('Hosting room ' + roomCode + ' · ' + (conns.size + 1) + ' player' + (conns.size ? 's' : ''));
+  else if (mode === 'guest') setStatus('In room ' + roomCode + ' · ' + (others.size + 1) + ' players');
+  else setStatus('Solo');
+}
+
+function startHost(){
+  if (typeof Peer === 'undefined'){ toast('Co-op library failed to load'); return; }
+  const code = code5();
+  setStatus('Opening room…');
+  peer = new Peer(PREFIX + code);
+  peer.on('open', id => {
+    mode = 'host'; me.id = id; roomCode = code;
+    shareUrl = location.origin + location.pathname + '?room=' + code;
+    document.getElementById('inviteBtn').textContent = 'Copy invite link';
+    updateStatus(); shareLink();
+  });
+  peer.on('connection', conn => {
+    conn.on('open', () => { conns.set(conn.peer, conn); updateStatus(); });
+    conn.on('data', d => onHostData(conn, d));
+    conn.on('close', () => {
+      const o = others.get(conn.peer);
+      conns.delete(conn.peer); others.delete(conn.peer); updateStatus();
+      if (o) toast(o.name + ' left');
+    });
+  });
+  peer.on('error', e => {
+    if (e.type === 'unavailable-id'){ peer.destroy(); startHost(); }
+    else if (mode !== 'host') setStatus('Co-op error: ' + e.type);
+  });
+}
+
+function startJoin(code){
+  if (typeof Peer === 'undefined'){ setStatus('Co-op unavailable — solo'); return; }
+  roomCode = code;
+  setStatus('Joining room ' + code + '…');
+  peer = new Peer();
+  const timer = setTimeout(() => { if (mode !== 'guest') setStatus("Couldn't reach room " + code + ' — playing solo'); }, 15000);
+  peer.on('open', id => {
+    me.id = id;
+    hostConn = peer.connect(PREFIX + code, { reliable: true });
+    hostConn.on('open', () => {
+      clearTimeout(timer); mode = 'guest';
+      hostConn.send({ t: 'hello', name: me.name });
+      document.getElementById('inviteBtn').style.display = 'none';
+      updateStatus(); toast('Joined room ' + code);
+    });
+    hostConn.on('data', onGuestData);
+    hostConn.on('close', () => {
+      mode = 'solo'; others.clear(); trees = makeTrees();
+      document.getElementById('inviteBtn').style.display = '';
+      setStatus('Host left — playing solo');
+    });
+  });
+  peer.on('error', e => {
+    clearTimeout(timer);
+    if (e.type === 'peer-unavailable') setStatus('Room ' + code + ' not found — playing solo');
+    else setStatus('Co-op error: ' + e.type);
+  });
+}
+
+function onHostData(conn, d){
+  if (!d || typeof d !== 'object') return;
+  if (d.t === 'hello'){
+    others.set(conn.peer, newRemote(conn.peer, String(d.name || 'Stick').slice(0, 14)));
+    updateStatus(); toast(others.get(conn.peer).name + ' joined');
+  } else if (d.t === 'me'){
+    const o = others.get(conn.peer); if (o) applyRemote(o, d);
+  } else if (d.t === 'hit'){
+    applyHit(d.tree | 0, conn.peer);
+  }
+}
+
+function onGuestData(d){
+  if (!d || typeof d !== 'object') return;
+  if (d.t === 'state'){
+    const seen = new Set();
+    for (const p of d.players){
+      if (p.id === me.id) continue;
+      seen.add(p.id);
+      let o = others.get(p.id);
+      if (!o){ o = newRemote(p.id, p.name); o.x = p.x; o.z = p.z; others.set(p.id, o); }
+      applyRemote(o, p);
+    }
+    for (const id of [...others.keys()]) if (!seen.has(id)) others.delete(id);
+    d.trees.forEach((t, i) => {
+      const tr = trees[i]; if (!tr) return;
+      if (t.hp < tr.hp && !tr.down) tr.shake = 0.35;
+      tr.hp = t.hp; tr.down = t.down;
+    });
+    updateStatus();
+  } else if (d.t === 'loot'){
+    gainLog(d.tree);
+  }
+}
+
+function newRemote(id, name){ return { id, name, x: 500, z: 470, tx: 500, tz: 470, face: 1, moving: false, phase: 0, chop: -1 }; }
+function applyRemote(o, p){
+  o.tx = clamp(+p.x || 0, 0, W); o.tz = clamp(+p.z || 0, 0, D);
+  o.face = p.face < 0 ? -1 : 1; o.moving = !!p.moving;
+  if (p.chop && o.chop < 0) o.chop = 0;
+  if (p.name) o.name = String(p.name).slice(0, 14);
+}
+
+function applyHit(i, who){
+  const t = trees[i];
+  if (!t || t.down) return;
+  t.hp--; t.shake = 0.35;
+  if (t.hp <= 0){
+    t.down = true; t.regrowAt = Date.now() + REGROW_MS;
+    if (who === me.id) gainLog(i);
+    else { const c = conns.get(who); if (c) c.send({ t: 'loot', tree: i }); }
+  }
+}
+
+function gainLog(i){
+  me.logs++; me.xp += 25; save('logs', me.logs); save('xp', me.xp);
+  const t = trees[i];
+  if (t) floaters.push({ text: '+1 Log', x: t.x, z: t.z, age: 0, big: true });
+  checkLevel();
+}
+
+let lastLvl = level(me.xp);
+function checkLevel(){
+  const l = level(me.xp);
+  if (l > lastLvl){ toast('Woodcutting level ' + l + '!'); floaters.push({ text: 'LEVEL UP', x: me.x, z: me.z, age: 0, big: true }); }
+  lastLvl = l;
+}
+
+let sendAcc = 0;
+function netTick(dt){
+  sendAcc += dt;
+  if (sendAcc < 1 / 15) return;
+  sendAcc = 0;
+  const mine = { id: me.id, name: me.name, x: Math.round(me.x), z: Math.round(me.z), face: me.face, moving: me.moving, chop: me.chop >= 0 };
+  if (mode === 'guest' && hostConn && hostConn.open){
+    hostConn.send(Object.assign({ t: 'me' }, mine));
+  } else if (mode === 'host' && conns.size){
+    const players = [mine];
+    for (const o of others.values()) players.push({ id: o.id, name: o.name, x: Math.round(o.tx), z: Math.round(o.tz), face: o.face, moving: o.moving, chop: o.chop >= 0 });
+    const msg = { t: 'state', players, trees: trees.map(t => ({ hp: t.hp, down: t.down })) };
+    for (const c of conns.values()) if (c.open) c.send(msg);
+  }
+}
+
+// ---------- input ----------
+const keys = new Set();
+addEventListener('keydown', e => {
+  if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
+  keys.add(e.key.toLowerCase());
+  if (e.key === ' ' || e.key.toLowerCase() === 'e'){ tryChop(); e.preventDefault(); }
+});
+addEventListener('keyup', e => keys.delete(e.key.toLowerCase()));
+addEventListener('blur', () => keys.clear());
+
+const isTouch = ('ontouchstart' in window) || navigator.maxTouchPoints > 0;
+const stick = { id: null, ox: 0, oy: 0, x: 0, y: 0 };
+if (isTouch){
+  document.getElementById('chopBtn').style.display = 'block';
+  document.getElementById('hint').textContent = 'Drag left side to move · tap CHOP near a tree';
+}
+cv.addEventListener('touchstart', e => {
+  for (const t of e.changedTouches){
+    if (stick.id === null && t.clientX < vw * 0.6){ stick.id = t.identifier; stick.ox = stick.x = t.clientX; stick.oy = stick.y = t.clientY; }
+  }
+  e.preventDefault();
+}, { passive: false });
+cv.addEventListener('touchmove', e => {
+  for (const t of e.changedTouches) if (t.identifier === stick.id){ stick.x = t.clientX; stick.y = t.clientY; }
+  e.preventDefault();
+}, { passive: false });
+const endTouch = e => { for (const t of e.changedTouches) if (t.identifier === stick.id) stick.id = null; };
+cv.addEventListener('touchend', endTouch); cv.addEventListener('touchcancel', endTouch);
+const chopBtn = document.getElementById('chopBtn');
+chopBtn.addEventListener('touchstart', e => { tryChop(); e.preventDefault(); }, { passive: false });
+chopBtn.addEventListener('click', tryChop);
+
+function nearestTree(){
+  let best = null, bd = 1e9;
+  for (const t of trees){
+    if (t.down) continue;
+    const dx = Math.abs(t.x - me.x), dz = Math.abs(t.z - me.z);
+    if (dx < 75 && dz < 40){ const d = dx + dz * 1.5; if (d < bd){ bd = d; best = t; } }
+  }
+  return best;
+}
+
+function tryChop(){
+  if (me.chop >= 0 || menuOpen) return;
+  me.chop = 0; me.hitDone = false;
+  const t = nearestTree();
+  if (t) me.face = t.x >= me.x ? 1 : -1;
+}
+
+function resolveChop(){
+  const t = nearestTree();
+  if (!t) return;
+  const chance = Math.min(0.92, 0.45 + 0.05 * (level(me.xp) - 1));
+  if (Math.random() > chance){ floaters.push({ text: 'miss', x: t.x, z: t.z, age: 0 }); return; }
+  me.xp += 5; save('xp', me.xp); checkLevel();
+  floaters.push({ text: '+5 xp', x: t.x, z: t.z, age: 0 });
+  if (isAuthority()) applyHit(t.id, me.id);
+  else { t.shake = 0.35; if (hostConn && hostConn.open) hostConn.send({ t: 'hit', tree: t.id }); }
+}
+
+// ---------- update ----------
+function update(dt){
+  let dx = 0, dz = 0;
+  if (keys.has('a') || keys.has('arrowleft')) dx--;
+  if (keys.has('d') || keys.has('arrowright')) dx++;
+  if (keys.has('w') || keys.has('arrowup')) dz--;
+  if (keys.has('s') || keys.has('arrowdown')) dz++;
+  if (stick.id !== null){
+    const sx = stick.x - stick.ox, sy = stick.y - stick.oy, m = Math.hypot(sx, sy);
+    if (m > 8){ const k = Math.min(1, m / 50); dx = sx / m * k; dz = sy / m * k; }
+  }
+  const mag = Math.hypot(dx, dz);
+  if (mag > 1){ dx /= mag; dz /= mag; }
+  const slow = me.chop >= 0 ? 0.25 : 1;
+  me.moving = mag > 0.05;
+  if (me.moving){
+    me.x = clamp(me.x + dx * 230 * dt * slow, 15, W - 15);
+    me.z = clamp(me.z + dz * 170 * dt * slow, 8, D);
+    if (Math.abs(dx) > 0.1 && me.chop < 0) me.face = dx > 0 ? 1 : -1;
+    me.phase += dt * 11;
+  }
+  if (me.chop >= 0){
+    me.chop += dt;
+    if (!me.hitDone && me.chop >= CHOP_HIT){ me.hitDone = true; resolveChop(); }
+    if (me.chop >= CHOP_TIME) me.chop = -1;
+  }
+
+  for (const o of others.values()){
+    const k = Math.min(1, dt * 10);
+    o.x += (o.tx - o.x) * k; o.z += (o.tz - o.z) * k;
+    if (o.moving) o.phase += dt * 11;
+    if (o.chop >= 0){ o.chop += dt; if (o.chop >= CHOP_TIME) o.chop = -1; }
+  }
+
+  const now = Date.now();
+  for (const t of trees){
+    if (t.shake > 0) t.shake = Math.max(0, t.shake - dt);
+    if (isAuthority() && t.down && now > t.regrowAt){ t.down = false; t.hp = t.max; }
+  }
+  for (let i = floaters.length - 1; i >= 0; i--){ floaters[i].age += dt; if (floaters[i].age > 1.2) floaters.splice(i, 1); }
+}
+
+// ---------- drawing ----------
+function line(...pts){ g.beginPath(); g.moveTo(pts[0][0], pts[0][1]); for (let i = 1; i < pts.length; i++) g.lineTo(pts[i][0], pts[i][1]); g.stroke(); }
+
+function drawField(V){
+  const band = (z0, z1, col) => {
+    g.fillStyle = col; g.beginPath();
+    for (let i = 0; i <= 20; i++){ const p = proj(V, W, lerp(z0, z1, i / 20)); i ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y); }
+    for (let i = 20; i >= 0; i--){ const p = proj(V, 0, lerp(z0, z1, i / 20)); g.lineTo(p.x, p.y); }
+    g.closePath(); g.fill();
+  };
+  band(0, D, '#3e5b30');
+  band(0, 110, '#354f2c'); // darker far band
+  g.strokeStyle = '#4c6c38'; g.lineWidth = 1.5;
+  for (let i = 1; i < 8; i++){ const a = proj(V, W * i / 8, 0), b = proj(V, W * i / 8, D); line([a.x, a.y], [b.x, b.y]); }
+  for (let j = 1; j < 6; j++){ const z = D * j / 6, a = proj(V, 0, z), b = proj(V, W, z); line([a.x, a.y], [b.x, b.y]); }
+}
+
+function drawTree(V, t, highlight){
+  const p = proj(V, t.x, t.z), S = V.unit * p.s;
+  const sh = t.shake > 0 ? Math.sin(t.shake * 70) * S * 0.04 : 0;
+  g.fillStyle = 'rgba(0,0,0,.2)';
+  g.beginPath(); g.ellipse(p.x, p.y, S * 0.42, S * 0.09, 0, 0, 7); g.fill();
+  if (highlight){
+    g.strokeStyle = 'rgba(255,230,120,.8)'; g.lineWidth = 2;
+    g.beginPath(); g.ellipse(p.x, p.y, S * 0.5, S * 0.12, 0, 0, 7); g.stroke();
+  }
+  g.lineCap = 'round';
+  if (t.down){
+    g.fillStyle = '#5b3b23';
+    g.fillRect(p.x - S * 0.07, p.y - S * 0.12, S * 0.14, S * 0.12);
+    g.fillStyle = '#c9a26b';
+    g.beginPath(); g.ellipse(p.x, p.y - S * 0.12, S * 0.07, S * 0.025, 0, 0, 7); g.fill();
+    return;
+  }
+  g.strokeStyle = '#5b3b23'; g.lineWidth = S * 0.11;
+  line([p.x, p.y], [p.x + sh, p.y - S * 0.9]);
+  g.fillStyle = '#2e6b3c';
+  g.beginPath(); g.arc(p.x + sh, p.y - S * 1.25, S * 0.55, 0, 7); g.fill();
+  g.fillStyle = '#3b7f48';
+  g.beginPath(); g.arc(p.x + sh - S * 0.25, p.y - S * 1.45, S * 0.32, 0, 7); g.fill();
+  if (t.hp < t.max){
+    const w = S * 0.6, x0 = p.x - w / 2, y0 = p.y - S * 2.0;
+    g.fillStyle = 'rgba(0,0,0,.35)'; g.fillRect(x0, y0, w, 4);
+    g.fillStyle = '#e8c35a'; g.fillRect(x0, y0, w * t.hp / t.max, 4);
+  }
+}
+
+function nameColor(s){ let h = 0; for (const ch of String(s)) h = (h * 31 + ch.charCodeAt(0)) % 360; return 'hsl(' + h + ',55%,35%)'; }
+
+function drawStick(V, o, isMe){
+  const p = proj(V, o.x, o.z), S = V.unit * p.s * 0.95;
+  const px = p.x, py = p.y, f = o.face;
+  g.fillStyle = 'rgba(0,0,0,.18)';
+  g.beginPath(); g.ellipse(px, py, S * 0.26, S * 0.06, 0, 0, 7); g.fill();
+  g.lineCap = 'round'; g.lineJoin = 'round';
+  g.strokeStyle = '#1b1b1b'; g.lineWidth = Math.max(1.6, S * 0.055);
+  const sw = o.moving ? Math.sin(o.phase) : 0;
+  const hipX = px, hipY = py - S * 0.44;
+  const neckX = px + f * S * 0.02, neckY = py - S * 0.77;
+  const headR = S * 0.105, headX = neckX + f * S * 0.01, headY = neckY - headR * 1.05;
+  // legs
+  for (const s of [1, -1]){
+    const a = sw * 0.55 * s;
+    const kx = hipX + Math.sin(a) * S * 0.22 + f * S * 0.025, ky = hipY + Math.cos(a) * S * 0.22;
+    const fx = hipX + Math.sin(a) * S * 0.4, fy = py;
+    line([hipX, hipY], [kx, ky], [fx, fy]);
+  }
+  line([hipX, hipY], [neckX, neckY]);
+  const shX = neckX, shY = neckY + S * 0.05, L = S * 0.33;
+  // back arm
+  const ba = -sw * 0.5 - 0.15;
+  line([shX, shY], [shX + f * Math.sin(ba) * L * 0.5 - f * S * 0.02, shY + Math.cos(ba) * L * 0.5], [shX + f * Math.sin(ba) * L, shY + Math.cos(ba) * L]);
+  // axe arm (angle from straight down, + = toward facing)
+  let ang = 0.35 + sw * 0.4;
+  if (o.chop >= 0){
+    const t = o.chop / CHOP_TIME;
+    ang = t < 0.45 ? lerp(0.35, 3.5, t / 0.45) : lerp(3.5, 1.15, Math.min(1, (t - 0.45) / 0.15));
+  }
+  const dx = f * Math.sin(ang), dy = Math.cos(ang);
+  const hx = shX + dx * L, hy = shY + dy * L;
+  line([shX, shY], [shX + dx * L * 0.5 + f * S * 0.02, shY + dy * L * 0.5], [hx, hy]);
+  // axe
+  const tipX = hx + dx * S * 0.24, tipY = hy + dy * S * 0.24;
+  g.strokeStyle = '#7a5532'; g.lineWidth = Math.max(1.4, S * 0.04);
+  line([hx - dx * S * 0.04, hy - dy * S * 0.04], [tipX, tipY]);
+  const nx = -f * Math.cos(ang), ny = Math.sin(ang); // blade faces swing direction
+  g.fillStyle = '#8b93a0';
+  g.beginPath();
+  g.moveTo(tipX - dx * S * 0.07, tipY - dy * S * 0.07);
+  g.lineTo(tipX + nx * S * 0.11 - dx * S * 0.09, tipY + ny * S * 0.11 - dy * S * 0.09);
+  g.lineTo(tipX + nx * S * 0.11 + dx * S * 0.03, tipY + ny * S * 0.11 + dy * S * 0.03);
+  g.lineTo(tipX, tipY);
+  g.closePath(); g.fill();
+  // head
+  g.strokeStyle = '#1b1b1b'; g.lineWidth = Math.max(1.6, S * 0.055);
+  g.fillStyle = '#f2efe9';
+  g.beginPath(); g.arc(headX, headY, headR, 0, 7); g.fill(); g.stroke();
+  // name tag
+  const fs = Math.max(10, Math.round(S * 0.13));
+  g.font = (isMe ? '700 ' : '600 ') + fs + 'px system-ui,sans-serif';
+  g.textAlign = 'center';
+  const label = o.name || 'Stick';
+  const tw = g.measureText(label).width;
+  const ty = headY - headR - fs * 0.6;
+  g.fillStyle = 'rgba(255,255,255,.8)';
+  g.fillRect(px - tw / 2 - 4, ty - fs * 0.9, tw + 8, fs * 1.2);
+  g.fillStyle = isMe ? '#1b1b1b' : nameColor(label);
+  g.fillText(label, px, ty);
+}
+
+function drawFloaters(V){
+  for (const fl of floaters){
+    const p = proj(V, fl.x, fl.z), S = V.unit * p.s;
+    const a = 1 - fl.age / 1.2;
+    g.globalAlpha = Math.max(0, a);
+    g.font = '700 ' + Math.round((fl.big ? 0.2 : 0.15) * S + 6) + 'px system-ui,sans-serif';
+    g.textAlign = 'center';
+    g.lineWidth = 3; g.strokeStyle = 'rgba(0,0,0,.6)';
+    const y = p.y - S * 1.9 - fl.age * S * 0.5;
+    g.strokeText(fl.text, p.x, y);
+    g.fillStyle = fl.big ? '#ffe27a' : '#fff';
+    g.fillText(fl.text, p.x, y);
+  }
+  g.globalAlpha = 1;
+}
+
+function draw(){
+  g.clearRect(0, 0, vw, vh);
+  const V = view();
+  drawField(V);
+  const near = nearestTree();
+  const ents = [];
+  for (const t of trees) ents.push({ z: t.z, d: () => drawTree(V, t, t === near) });
+  for (const o of others.values()) ents.push({ z: o.z, d: () => drawStick(V, o, false) });
+  ents.push({ z: me.z + 0.01, d: () => drawStick(V, me, true) });
+  ents.sort((a, b) => a.z - b.z);
+  for (const e of ents) e.d();
+  drawFloaters(V);
+  if (stick.id !== null){
+    g.strokeStyle = 'rgba(0,0,0,.25)'; g.lineWidth = 3;
+    g.beginPath(); g.arc(stick.ox, stick.oy, 50, 0, 7); g.stroke();
+    g.fillStyle = 'rgba(0,0,0,.25)';
+    const sx = stick.x - stick.ox, sy = stick.y - stick.oy, m = Math.hypot(sx, sy), k = m > 50 ? 50 / m : 1;
+    g.beginPath(); g.arc(stick.ox + sx * k, stick.oy + sy * k, 20, 0, 7); g.fill();
+  }
+}
+
+// ---------- HUD ----------
+const hud = { lvl: document.getElementById('wcLvl'), bar: document.getElementById('wcBar'), logs: document.getElementById('logs'), name: document.getElementById('hudName') };
+let hudKey = '';
+function updateHud(){
+  const l = level(me.xp), key = me.xp + '|' + me.logs + '|' + me.name;
+  if (key === hudKey) return; hudKey = key;
+  hud.lvl.textContent = l; hud.logs.textContent = me.logs; hud.name.textContent = me.name;
+  const a = xpFor(l), b = xpFor(l + 1);
+  hud.bar.style.width = Math.round(100 * (me.xp - a) / (b - a)) + '%';
+}
+
+let toastTimer = 0;
+function toast(t){
+  const el = document.getElementById('toast');
+  el.textContent = t; el.style.opacity = 1;
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => el.style.opacity = 0, 2200);
+}
+
+async function shareLink(){
+  if (!shareUrl) return;
+  try {
+    if (navigator.share && isTouch){ await navigator.share({ title: 'Stick Art Online', text: 'Join my Stick Art Online world', url: shareUrl }); return; }
+  } catch(e){ if (e && e.name === 'AbortError') return; }
+  try { await navigator.clipboard.writeText(shareUrl); toast('Invite link copied'); }
+  catch(e){ prompt('Send this link to a friend:', shareUrl); }
+}
+document.getElementById('inviteBtn').addEventListener('click', () => { if (mode === 'host') shareLink(); else startHost(); });
+
+// ---------- menu ----------
+let menuOpen = true;
+const params = new URLSearchParams(location.search);
+const joinCode = (params.get('room') || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+const nameIn = document.getElementById('nameIn');
+nameIn.value = me.name;
+if (joinCode){
+  document.getElementById('menuText').textContent = 'Joining room ' + joinCode;
+  document.getElementById('playBtn').textContent = 'Join game';
+}
+if (typeof Peer === 'undefined') document.getElementById('libWarn').style.display = 'block';
+function begin(){
+  me.name = (nameIn.value.trim() || 'Stick' + Math.floor(Math.random() * 900 + 100)).slice(0, 14);
+  save('name', me.name);
+  document.getElementById('menu').style.display = 'none';
+  menuOpen = false; nameIn.blur();
+  if (joinCode) startJoin(joinCode);
+}
+document.getElementById('playBtn').addEventListener('click', begin);
+nameIn.addEventListener('keydown', e => { if (e.key === 'Enter') begin(); });
+
+// ---------- loop ----------
+let last = performance.now();
+function frame(now){
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  if (!menuOpen) update(dt);
+  netTick(dt);
+  draw();
+  updateHud();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
